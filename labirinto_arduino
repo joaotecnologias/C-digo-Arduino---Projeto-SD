@@ -37,9 +37,11 @@ const int CENTRO_X = 90;
 const int CENTRO_Y = 90;
 
 // Quanto o servo pode girar para cada lado a partir do centro.
-// Servo ligado direto no eixo (versao corte a laser): 8 graus.
-// Nao passe de 8: acima disso a bandeja pode bater na base.
-const int CURSO_MAX = 8;
+// Projeto original (corte a laser) foi desenhado para 8 graus.
+// Aqui esta em 12 graus (mais inclinacao). Valores acima de 8 NAO foram
+// verificados no desenho: aumente de 1 em 1 e confira, com o servo preso,
+// se a bandeja ou o quadro bate na base ou nas torres. Se bater, diminua.
+const int CURSO_MAX = 12;
 
 // Inverta se o tabuleiro inclinar para o lado errado.
 const bool INVERTE_X = false;
