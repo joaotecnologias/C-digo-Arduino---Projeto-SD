@@ -13,14 +13,6 @@ testes/teste_joystick_lcd/teste_joystick_lcd.ino   testa joystick e LCD
 testes/teste_servos/teste_servos.ino               testa os dois servos
 ```
 
-A pasta de cada sketch tem o mesmo nome do arquivo `.ino`, como a Arduino IDE exige.
-
-## Versao com e sem LCD
-
-- Com LCD: use `labirinto_arduino` (precisa da biblioteca LiquidCrystal I2C).
-- Sem LCD: use `labirinto_arduino_sem_lcd`. Os avisos e o tempo saem no
-  Monitor Serial a 9600, e o buzzer e o LED continuam avisando largada e chegada.
-
 ## Bibliotecas
 
 - `Servo` e `EEPROM` e `Wire`: já vêm com a IDE.
