@@ -1,136 +1,68 @@
 /*
   LABIRINTO INCLINAVEL - Arduino Uno
   ----------------------------------
-  Joystick PS2 (KY-023) controla dois servos (eixos X e Y).
-  Ao chegar no fim: LED acende, buzzer apita e o tempo vai para o Monitor Serial (9600).
-  O melhor tempo fica salvo na EEPROM.
+  Versao simples: o joystick controla os dois servos (eixos X e Y).
+  Nao usa LCD, botoes, LED, buzzer nem sensores.
 
-  Bibliotecas:
-    - Servo (ja vem com a IDE)
-    - EEPROM (ja vem com a IDE)
+  Biblioteca: Servo (ja vem com a IDE)
 
-  Ligacoes (ver documento do projeto):
-    A0 joystick VRx | A1 joystick VRy | D2 joystick SW
-    D3 sensor de chegada | D4 sensor de largada | D5 botao reset do recorde
-    D7 LED | D8 buzzer ativo | D9 servo X | D10 servo Y
-    (sem LCD: os avisos saem no Monitor Serial a 9600)
+  Ligacoes:
+    Joystick: VRx -> A0 | VRy -> A1 | +5V -> 5V | GND -> GND
+              (o botao SW nao e usado)
+    Servo X (sinal) -> D9
+    Servo Y (sinal) -> D10
+    Servos: vermelho -> 5V | marrom/preto -> GND
+    Capacitor de 470 a 1000 uF entre 5V e GND, perto dos servos
+    (perna maior no 5V). GND dos servos ligado ao GND do Arduino.
+
+  AO LIGAR: deixe o joystick SOLTO no centro. Nos primeiros 0,7 segundo
+  o programa mede o ponto neutro dele.
 */
 
 #include <Servo.h>
-#include <EEPROM.h>
 
 // ---------------- PINOS ----------------
-const byte PIN_JOY_X     = A0;
-const byte PIN_JOY_Y     = A1;
-const byte PIN_JOY_BTN   = 2;
-const byte PIN_FIM       = 3;
-const byte PIN_LARGADA   = 4;
-const byte PIN_RESET_REC = 5;
-const byte PIN_LED       = 7;
-const byte PIN_BUZZER    = 8;
-const byte PIN_SERVO_X   = 9;
-const byte PIN_SERVO_Y   = 10;
+const byte PIN_JOY_X   = A0;
+const byte PIN_JOY_Y   = A1;
+const byte PIN_SERVO_X = 9;
+const byte PIN_SERVO_Y = 10;
 
 // ---------------- AJUSTES ----------------
-// Angulo do servo com o tabuleiro nivelado. Ajuste na calibracao.
-const int CENTRO_X = 90;
-const int CENTRO_Y = 90;
+// Angulo de cada servo com o tabuleiro nivelado.
+// Use o calibra_servos.ino para achar os valores certos.
+const int CENTRO_X = 95;
+const int CENTRO_Y = 60;
 
-// Quanto o servo pode girar para cada lado a partir do centro.
-// Projeto original (corte a laser) foi desenhado para 8 graus.
-// Aqui esta em 12 graus (mais inclinacao). Valores acima de 8 NAO foram
-// verificados no desenho: aumente de 1 em 1 e confira, com o servo preso,
-// se a bandeja ou o quadro bate na base ou nas torres. Se bater, diminua.
-const int CURSO_MAX = 12;
+// Quanto cada servo pode girar para cada lado a partir do centro.
+// O desenho da estrutura foi verificado ate 8 graus. Acima disso,
+// confira se a bandeja bate na base e diminua se bater.
+const int CURSO_MAX = 15;
 
-// Inverta se o tabuleiro inclinar para o lado errado.
-const bool INVERTE_X = false;
-const bool INVERTE_Y = false;
+// Troque para true se o tabuleiro inclinar para o lado contrario.
+const bool INVERTE_X = true;
+const bool INVERTE_Y = true;
 
-const int  ZONA_MORTA      = 40;    // joystick parado oscila; ignora pequenas variacoes (0-512)
-const float SUAVIZACAO     = 0.15;  // 0.05 = muito suave | 0.5 = resposta rapida
-const unsigned long PERIODO_SERVO_MS = 20;   // atualiza servos a cada 20 ms
-const unsigned long PERIODO_TEMPO_MS = 500;  // mostra o tempo no Serial a cada 500 ms
-const unsigned long DEBOUNCE_MS      = 50;
-const unsigned long TEMPO_MAXIMO_MS  = 600000UL; // 10 min: desiste e volta ao inicio
-const bool USA_SENSOR_LARGADA = true;  // false = cronometro comeca ao apertar o botao
-
-
-// ---------------- EEPROM ----------------
-const int  EE_ENDERECO = 0;
-const unsigned long EE_ASSINATURA = 0x4C414231UL; // "LAB1": confirma que ha recorde valido
-
-struct Recorde {
-  unsigned long assinatura;
-  unsigned long tempoMs;
-};
+const int   ZONA_MORTA   = 60;    // ignora pequenas oscilacoes do joystick parado (0-512)
+const float SUAVIZACAO   = 0.10;  // 0.05 = muito suave | 0.5 = resposta rapida
+const byte  AMOSTRAS_JOY = 8;     // media de leituras: reduz ruido e tremor
+const unsigned long PERIODO_SERVO_MS = 20;   // atualiza os servos a cada 20 ms
 
 // ---------------- ESTADO ----------------
-enum Estado { PRONTO, AGUARDA_LARGADA, JOGANDO, FIM };
-Estado estado = PRONTO;
-
 Servo servoX, servoY;
 int joyCentroX = 512, joyCentroY = 512;
 float anguloX = CENTRO_X, anguloY = CENTRO_Y;
-
-unsigned long inicioMs = 0;
-unsigned long tempoFinalMs = 0;
-unsigned long recordeMs = 0;
+int ultimoX = -1, ultimoY = -1;   // ultimo angulo enviado a cada servo
 unsigned long ultimoServoMs = 0;
-unsigned long ultimoTempoMs = 0;
 
-// ---------------- BOTOES COM DEBOUNCE ----------------
-struct Botao {
-  byte pino;
-  bool estavel;
-  bool leituraAnterior;
-  unsigned long mudouEm;
-};
-
-Botao btnJoy   = {PIN_JOY_BTN,   HIGH, HIGH, 0};
-Botao btnFim   = {PIN_FIM,       HIGH, HIGH, 0};
-Botao btnReset = {PIN_RESET_REC, HIGH, HIGH, 0};
-
-// Retorna true uma vez, no momento em que o botao e apertado.
-bool apertou(Botao &b) {
-  bool leitura = digitalRead(b.pino);
-  if (leitura != b.leituraAnterior) {
-    b.mudouEm = millis();
-    b.leituraAnterior = leitura;
-  }
-  if (millis() - b.mudouEm > DEBOUNCE_MS && leitura != b.estavel) {
-    b.estavel = leitura;
-    if (b.estavel == LOW) return true;
-  }
-  return false;
+// ---------------- FUNCOES ----------------
+// Le o pino varias vezes e devolve a media.
+int leMedia(byte pino) {
+  long soma = 0;
+  for (byte i = 0; i < AMOSTRAS_JOY; i++) soma += analogRead(pino);
+  return soma / AMOSTRAS_JOY;
 }
 
-// ---------------- FUNCOES AUXILIARES ----------------
-void bipe(int duracaoMs) {
-  digitalWrite(PIN_BUZZER, HIGH);
-  delay(duracaoMs);
-  digitalWrite(PIN_BUZZER, LOW);
-}
-
-void formataTempo(unsigned long ms, char *saida) {
-  unsigned long min = ms / 60000UL;
-  unsigned long seg = (ms / 1000UL) % 60;
-  unsigned long dec = (ms / 10UL) % 100;
-  sprintf(saida, "%02lu:%02lu.%02lu", min, seg, dec);
-}
-
-void carregaRecorde() {
-  Recorde r;
-  EEPROM.get(EE_ENDERECO, r);
-  recordeMs = (r.assinatura == EE_ASSINATURA) ? r.tempoMs : 0;
-}
-
-void salvaRecorde(unsigned long ms) {
-  Recorde r = {EE_ASSINATURA, ms};
-  EEPROM.put(EE_ENDERECO, r);   // put so grava bytes que mudaram
-  recordeMs = ms;
-}
-
+// Mede a posicao de repouso do joystick.
 void calibraJoystick() {
   long somaX = 0, somaY = 0;
   for (int i = 0; i < 32; i++) {
@@ -142,7 +74,7 @@ void calibraJoystick() {
   joyCentroY = somaY / 32;
 }
 
-// Converte leitura do joystick em angulo do servo.
+// Converte a leitura do joystick em angulo do servo.
 float joystickParaAngulo(int leitura, int centro, int anguloCentro, bool inverte) {
   int desvio = leitura - centro;
   if (abs(desvio) < ZONA_MORTA) desvio = 0;
@@ -156,17 +88,14 @@ float joystickParaAngulo(int leitura, int centro, int anguloCentro, bool inverte
   return anguloCentro + fracao * CURSO_MAX;
 }
 
-void moveServos(bool seguirJoystick) {
+void moveServos() {
   if (millis() - ultimoServoMs < PERIODO_SERVO_MS) return;
   ultimoServoMs = millis();
 
-  float alvoX = CENTRO_X, alvoY = CENTRO_Y;
-  if (seguirJoystick) {
-    alvoX = joystickParaAngulo(analogRead(PIN_JOY_X), joyCentroX, CENTRO_X, INVERTE_X);
-    alvoY = joystickParaAngulo(analogRead(PIN_JOY_Y), joyCentroY, CENTRO_Y, INVERTE_Y);
-  }
+  float alvoX = joystickParaAngulo(leMedia(PIN_JOY_X), joyCentroX, CENTRO_X, INVERTE_X);
+  float alvoY = joystickParaAngulo(leMedia(PIN_JOY_Y), joyCentroY, CENTRO_Y, INVERTE_Y);
 
-  // Filtro: aproxima aos poucos do alvo. Evita trancos e picos de corrente.
+  // Aproxima aos poucos do alvo: evita trancos e picos de corrente.
   anguloX += (alvoX - anguloX) * SUAVIZACAO;
   anguloY += (alvoY - anguloY) * SUAVIZACAO;
 
@@ -174,42 +103,15 @@ void moveServos(bool seguirJoystick) {
   anguloX = constrain(anguloX, CENTRO_X - CURSO_MAX, CENTRO_X + CURSO_MAX);
   anguloY = constrain(anguloY, CENTRO_Y - CURSO_MAX, CENTRO_Y + CURSO_MAX);
 
-  servoX.write((int)(anguloX + 0.5));
-  servoY.write((int)(anguloY + 0.5));
+  // So manda ao servo quando o angulo inteiro muda: evita tremor parado.
+  int nx = (int)(anguloX + 0.5);
+  int ny = (int)(anguloY + 0.5);
+  if (nx != ultimoX) { servoX.write(nx); ultimoX = nx; }
+  if (ny != ultimoY) { servoY.write(ny); ultimoY = ny; }
 }
 
-void telaPronto() {
-  char buf[12];
-  Serial.println(F("Aperte o botao do joystick para jogar"));
-  if (recordeMs > 0) {
-    formataTempo(recordeMs, buf);
-    Serial.print(F("Recorde: "));
-    Serial.println(buf);
-  } else {
-    Serial.println(F("Sem recorde"));
-  }
-}
-
-void telaTempo(unsigned long ms) {
-  char buf[12];
-  formataTempo(ms, buf);
-  Serial.print(F("Tempo "));
-  Serial.println(buf);
-}
-
-// ---------------- SETUP ----------------
+// ---------------- SETUP / LOOP ----------------
 void setup() {
-  pinMode(PIN_JOY_BTN, INPUT_PULLUP);
-  pinMode(PIN_FIM, INPUT_PULLUP);
-  pinMode(PIN_LARGADA, INPUT_PULLUP);
-  pinMode(PIN_RESET_REC, INPUT_PULLUP);
-  pinMode(PIN_LED, OUTPUT);
-  pinMode(PIN_BUZZER, OUTPUT);
-
-  Serial.begin(9600);
-
-  Serial.println(F("Labirinto - calibrando..."));
-
   // Servos comecam no centro para o tabuleiro nao dar tranco.
   servoX.write(CENTRO_X);
   servoY.write(CENTRO_Y);
@@ -218,91 +120,8 @@ void setup() {
 
   delay(500);
   calibraJoystick();   // nao mexa no joystick ao ligar
-  carregaRecorde();
-
-  bipe(60);
-  telaPronto();
 }
 
-// ---------------- LOOP ----------------
 void loop() {
-  // Apagar recorde: apertar o botao de reset no estado PRONTO.
-  if (estado == PRONTO && apertou(btnReset)) {
-    salvaRecorde(0);
-    recordeMs = 0;
-    telaPronto();
-  }
-
-  switch (estado) {
-
-    case PRONTO:
-      moveServos(false);              // mantem nivelado
-      if (apertou(btnJoy)) {
-        Serial.println(USA_SENSOR_LARGADA ? F("Pode ir!") : F("Valendo!"));
-        bipe(80);
-        if (USA_SENSOR_LARGADA) {
-          estado = AGUARDA_LARGADA;
-        } else {
-          inicioMs = millis();
-          estado = JOGANDO;
-        }
-      }
-      break;
-
-    case AGUARDA_LARGADA:
-      moveServos(true);
-      // Bola sai de cima da microchave: comeca a contar.
-      if (digitalRead(PIN_LARGADA) == HIGH) {
-        inicioMs = millis();
-        estado = JOGANDO;
-      }
-      break;
-
-    case JOGANDO: {
-      moveServos(true);
-      unsigned long decorrido = millis() - inicioMs;
-
-      if (millis() - ultimoTempoMs >= PERIODO_TEMPO_MS) {
-        ultimoTempoMs = millis();
-        telaTempo(decorrido);
-      }
-
-      if (apertou(btnFim)) {
-        tempoFinalMs = decorrido;
-        estado = FIM;
-
-        digitalWrite(PIN_LED, HIGH);
-        bool novoRecorde = (recordeMs == 0 || tempoFinalMs < recordeMs);
-        if (novoRecorde) salvaRecorde(tempoFinalMs);
-
-        Serial.println(novoRecorde ? F("NOVO RECORDE!") : F("Chegou!"));
-        telaTempo(tempoFinalMs);
-
-        // Bipe de vitoria: 3 curtos (ou 5 se for recorde).
-        int bipes = novoRecorde ? 5 : 3;
-        for (int i = 0; i < bipes; i++) {
-          bipe(120);
-          delay(80);
-        }
-        Serial.print("Tempo (ms): ");
-        Serial.println(tempoFinalMs);
-      }
-
-      // Desistencia: botao do joystick no meio do jogo ou tempo maximo.
-      if (estado == JOGANDO && (apertou(btnJoy) || decorrido > TEMPO_MAXIMO_MS)) {
-        estado = PRONTO;
-        telaPronto();
-      }
-      break;
-    }
-
-    case FIM:
-      moveServos(false);              // nivela para a bola nao sair
-      if (apertou(btnJoy)) {
-        digitalWrite(PIN_LED, LOW);
-        estado = PRONTO;
-        telaPronto();
-      }
-      break;
-  }
+  moveServos();
 }
